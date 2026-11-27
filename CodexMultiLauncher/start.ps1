@@ -15,6 +15,8 @@ if (-not ($health.ok -and $health.service -eq 'CodexMultiLauncher')) {
     } else {
         $pythonPath = (Get-Command python -ErrorAction Stop).Source
     }
+    & $pythonPath -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
+    if ($LASTEXITCODE -ne 0) { throw "Python 3.11 or newer is required to read Codex TOML configuration." }
     $serverPath = Join-Path $PSScriptRoot 'server.py'
     $logPath = Join-Path $DataRoot 'server.log'
     $commandLine = '"{0}" "{1}" --port {2} --data-root "{3}" --log-file "{4}"' -f $pythonPath, $serverPath, $Port, $DataRoot, $logPath

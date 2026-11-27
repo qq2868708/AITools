@@ -8,6 +8,7 @@ Windows AppX launch used by the Codex desktop package.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import uuid
 import webbrowser
 from datetime import datetime, timezone
@@ -41,6 +43,21 @@ DEFAULT_REASONING = "xhigh"
 DEFAULT_WIRE_API = "responses"
 USER_HOME = Path(os.environ.get("USERPROFILE", str(Path.home())))
 
+# The taskbar badge belongs to the Codex window.  These presets only control
+# the window identity/icon; the profile id remains part of the AppUserModelID
+# so two profiles cannot be grouped even when they use the same preset.
+ICON_PRESETS = {
+    "codex-original": {"label": "原版", "color": "#000000"},
+    "codex-blue": {"label": "蓝色", "color": "#2f80ed"},
+    "codex-green": {"label": "绿色", "color": "#27ae60"},
+    "codex-orange": {"label": "橙色", "color": "#dd7a24"},
+    "codex-purple": {"label": "紫色", "color": "#9254d5"},
+    "codex-pink": {"label": "粉色", "color": "#d64787"},
+}
+DEFAULT_ICON_KEY = "codex-original"
+LEGACY_ICON_KEYS = {"blue-xx": "codex-blue", "green-yty": "codex-green", "orange-whj": "codex-orange",
+                    "blue-swj": "codex-blue", "pink-skc": "codex-pink", "purple": "codex-purple"}
+
 STATE_LOCK = threading.RLock()
 PROCESSES: dict[str, subprocess.Popen[Any]] = {}
 PROCESS_STARTED: dict[str, str] = {}
@@ -49,6 +66,7 @@ PROCESS_CONFIRMED: set[str] = set()
 PROCESS_SNAPSHOT: list[dict[str, Any]] = []
 PROCESS_SNAPSHOT_TIME = 0.0
 STARTUP_GRACE_SECONDS = 20.0
+TASKBAR_PROCESSES: dict[tuple[str, int], subprocess.Popen[Any]] = {}
 
 
 def utc_now() -> str:
@@ -75,6 +93,9 @@ def normalize_profiles(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
         default_id = preferred.get("id")
     for profile in normalized:
         profile["isDefault"] = bool(default_id and profile.get("id") == default_id)
+        profile["iconKey"] = LEGACY_ICON_KEYS.get(profile.get("iconKey"), profile.get("iconKey"))
+        if profile.get("iconKey") not in ICON_PRESETS:
+            profile["iconKey"] = DEFAULT_ICON_KEY
     return normalized
 
 
@@ -101,6 +122,7 @@ def get_codex_processes() -> list[dict[str, Any]]:
     if now - PROCESS_SNAPSHOT_TIME < 1.0:
         return PROCESS_SNAPSHOT
     command = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "Get-CimInstance Win32_Process -Filter \"Name = 'ChatGPT.exe'\" "
         "| Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
     )
@@ -109,6 +131,8 @@ def get_codex_processes() -> list[dict[str, Any]]:
             [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -213,10 +237,116 @@ def write_profile_files(profile: dict[str, Any]) -> None:
         "executablePath": profile.get("executablePath", ""),
         "sourceRoot": profile.get("sourceRoot", ""),
         "sourceAppData": profile.get("sourceAppData", ""),
+        "iconKey": profile.get("iconKey", DEFAULT_ICON_KEY),
+        "iconLabel": ICON_PRESETS.get(profile.get("iconKey"), ICON_PRESETS[DEFAULT_ICON_KEY])["label"],
+        "iconColor": ICON_PRESETS.get(profile.get("iconKey"), ICON_PRESETS[DEFAULT_ICON_KEY])["color"],
+        "taskbarAppUserModelId": taskbar_app_user_model_id(profile),
     }
     runtime_home, runtime_roaming, runtime_local = profile_runtime_paths(profile)
     persisted.update(runtimeHome=str(runtime_home), runtimeAppData=str(runtime_roaming), runtimeLocalAppData=str(runtime_local))
     (root / "profile.json").write_text(json.dumps(persisted, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def taskbar_app_user_model_id(profile: dict[str, Any]) -> str:
+    # AUMIDs are deliberately stable and contain no user path or secret.
+    digest = hashlib.sha256(str(profile["id"]).encode("utf-8")).hexdigest()[:24]
+    return f"HappyElements.CodexMultiLauncher.{digest}"
+
+
+def taskbar_spec(profile: dict[str, Any]) -> dict[str, str]:
+    preset = ICON_PRESETS.get(profile.get("iconKey"), ICON_PRESETS[DEFAULT_ICON_KEY])
+    return {
+        "appId": taskbar_app_user_model_id(profile),
+        "name": profile.get("name") or profile["id"],
+        "iconKey": profile.get("iconKey", DEFAULT_ICON_KEY),
+        "iconPath": str(profile_root(profile["id"]) / f"taskbar-v2-{profile.get('iconKey', DEFAULT_ICON_KEY)}.ico"),
+        **preset,
+        "relaunchCommand": subprocess.list2cmdline([
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+            "-File", str(profile_root(profile["id"]) / "relaunch.ps1"),
+        ]),
+    }
+
+
+def sync_taskbar_profile(profile: dict[str, Any], pids: list[int]) -> None:
+    """One watcher per actual client process, never per Chromium child."""
+    if not pids:
+        return
+    root = profile_root(profile["id"])
+    root.mkdir(parents=True, exist_ok=True)
+    # RelaunchCommand has a small Shell property buffer. Keep it short by
+    # placing an entry point beside the instance rather than two long paths.
+    launcher = str(ROOT / "launch-profile.ps1").replace("'", "''")
+    quoted_root = str(root).replace("'", "''")
+    relaunch = f"& '{launcher}' -ProfileRoot '{quoted_root}'\n"
+    relaunch_path = root / "relaunch.ps1"
+    if not relaunch_path.exists() or relaunch_path.read_text(encoding="utf-8-sig") != relaunch:
+        relaunch_path.write_text(relaunch, encoding="utf-8-sig")
+    spec = taskbar_spec(profile)
+    icon_source = ROOT / "icons" / f"{spec['iconKey']}.ico"
+    icon_target = Path(spec["iconPath"])
+    if not icon_target.exists() or icon_target.read_bytes() != icon_source.read_bytes():
+        shutil.copyfile(icon_source, icon_target)
+    path = root / "taskbar.json"
+    encoded = json.dumps(spec, ensure_ascii=False, indent=2)
+    if not path.exists() or path.read_text(encoding="utf-8") != encoded:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(encoded, encoding="utf-8")
+        temporary.replace(path)
+    for pid in pids:
+        key = (profile["id"], pid)
+        current = TASKBAR_PROCESSES.get(key)
+        if current is not None and current.poll() is None:
+            continue
+        status_path = root / f"taskbar-status-{pid}.json"
+        status_path.unlink(missing_ok=True)
+        windows_ps = str(Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        with (root / f"taskbar-watcher-{pid}.log").open("ab") as log:
+            TASKBAR_PROCESSES[key] = subprocess.Popen([
+                windows_ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                "-File", str(ROOT / "taskbar-watch.ps1"), "-ProfileRoot", str(root),
+                "-ProcessId", str(pid), "-OwnerProcessId", str(os.getpid()),
+            ], cwd=str(ROOT), stdout=log, stderr=log,
+               env={key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"},
+               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def taskbar_state(profile: dict[str, Any], pids: list[int]) -> dict[str, Any]:
+    if not pids:
+        return {"taskbarStatus": "stopped", "taskbarMessage": "下次启动时应用所选图标"}
+    states = []
+    try:
+        for pid in pids:
+            path = profile_root(profile["id"]) / f"taskbar-status-{pid}.json"
+            states.append(json.loads(path.read_text(encoding="utf-8")))
+        if any(item.get("status") == "error" for item in states):
+            return {"taskbarStatus": "error", "taskbarMessage": "任务栏图标应用失败，请查看实例目录下的 taskbar-status 文件"}
+        if all(item.get("status") == "applied" and item.get("iconKey") == profile.get("iconKey", DEFAULT_ICON_KEY) for item in states):
+            return {"taskbarStatus": "applied", "taskbarMessage": "任务栏图标已应用"}
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return {"taskbarStatus": "waiting", "taskbarMessage": "等待应用到 Codex 窗口…"}
+
+
+def taskbar_monitor(stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            with STATE_LOCK:
+                profiles = load_profiles()
+            active = set()
+            for profile in profiles:
+                pids = discover_profile_processes(profile)
+                active.update((profile["id"], pid) for pid in pids)
+                sync_taskbar_profile(profile, pids)
+            for key, process in list(TASKBAR_PROCESSES.items()):
+                if key not in active:
+                    if process.poll() is None:
+                        process.terminate()
+                    process.wait(timeout=3)
+                    TASKBAR_PROCESSES.pop(key, None)
+        except Exception as error:  # Keep client launch/stop independent of Explorer.
+            print(f"Taskbar monitor: {type(error).__name__}", file=sys.stderr, flush=True)
+        stop.wait(2)
 
 
 def protect_token(token: str) -> str:
@@ -237,6 +367,65 @@ def protect_token(token: str) -> str:
     if completed.returncode != 0 or not completed.stdout.strip():
         raise RuntimeError(completed.stderr.strip() or "Windows DPAPI encryption failed")
     return completed.stdout.strip()
+
+
+def read_config(path: Path) -> dict[str, Any]:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except tomllib.TOMLDecodeError:
+        # Parser errors can quote input; never return configuration secrets.
+        raise ValueError("配置文件 TOML 格式无效") from None
+
+
+def selected_config(config: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    selected = config.get("profile")
+    if selected:
+        overrides = config.get("profiles", {}).get(selected)
+        if not isinstance(overrides, dict):
+            raise ValueError("配置文件中选中的 profile 不存在")
+        config = {**config, **overrides}
+    provider_id = config.get("model_provider", "openai")
+    if not isinstance(provider_id, str):
+        raise ValueError("model_provider 必须是字符串")
+    provider = config.get("model_providers", {}).get(provider_id)
+    if provider is None and provider_id == "openai":
+        provider = {"base_url": "https://api.openai.com/v1", "requires_openai_auth": True}
+    if not isinstance(provider, dict):
+        raise ValueError("配置文件中选中的 Provider 不存在")
+    return config, provider_id, provider
+
+
+def runtime_config_state(profile: dict[str, Any]) -> dict[str, Any]:
+    path = profile_runtime_paths(profile)[0] / "config.toml"
+    result = {
+        "configPath": str(path), "configError": "", "provider": "",
+        "baseUrl": "", "model": "", "reasoningEffort": "", "wireApi": "",
+        "contextWindow": None, "autoCompactTokenLimit": None,
+        "tokenConfigured": False, "authSource": "", "authStatus": "",
+    }
+    try:
+        config, provider_id, provider = selected_config(read_config(path))
+        env_key = provider.get("env_key")
+        bearer = provider.get("experimental_bearer_token")
+        if env_key:
+            auth_source = f"环境变量 {env_key}"
+            configured = bool(profile.get("tokenProtected")) if env_key == "TOKENAPI_API_KEY" else None
+            auth_status = "启动器已保存 Token；运行进程环境未核验" if configured else "运行进程环境未核验"
+        elif bearer:
+            auth_source, auth_status, configured = "配置文件 Bearer Token", "已配置", True
+        elif provider.get("requires_openai_auth"):
+            auth_source, auth_status, configured = "OpenAI 登录", "登录状态未核验", None
+        else:
+            auth_source, auth_status, configured = "未声明认证来源", "未配置", False
+        result.update(
+            provider=provider_id, baseUrl=provider.get("base_url", ""), model=config.get("model", ""),
+            reasoningEffort=config.get("model_reasoning_effort", ""), wireApi=provider.get("wire_api", "responses"),
+            contextWindow=config.get("model_context_window"), autoCompactTokenLimit=config.get("model_auto_compact_token_limit"),
+            tokenConfigured=configured, authSource=auth_source, authStatus=auth_status,
+        )
+    except (OSError, ValueError, TypeError, AttributeError):
+        result["configError"] = "无法读取当前配置，请检查文件是否存在、TOML 格式及选中的 Provider/profile"
+    return result
 
 
 def sanitize_profile(profile: dict[str, Any]) -> dict[str, Any]:
@@ -267,18 +456,18 @@ def sanitize_profile(profile: dict[str, Any]) -> dict[str, Any]:
         status = "stopped"
         pid = None
 
+    name = profile.get("name", profile_id)
+    if profile_id == "import-sub2api" and name == "Sub2API（现有配置）":
+        name = "默认实例（.codex）"
+    elif profile_id == "import-tokenapi" and name == "TokenAPI（隔离）":
+        name = "隔离实例（.codex-sub2api）"
     return {
         "id": profile_id,
-        "name": profile.get("name", profile_id),
+        "name": name,
         "isDefault": bool(profile.get("isDefault")),
         "enabled": bool(profile.get("enabled", True)),
-        "baseUrl": profile.get("baseUrl", DEFAULT_BASE_URL),
-        "model": profile.get("model", DEFAULT_MODEL),
-        "reasoningEffort": profile.get("reasoningEffort", DEFAULT_REASONING),
-        "wireApi": profile.get("wireApi", DEFAULT_WIRE_API),
         "workspace": profile.get("workspace", ""),
         "executablePath": profile.get("executablePath", ""),
-        "tokenConfigured": bool(profile.get("tokenProtected")),
         "status": status,
         "pid": pid,
         "startedAt": PROCESS_STARTED.get(profile_id),
@@ -287,6 +476,13 @@ def sanitize_profile(profile: dict[str, Any]) -> dict[str, Any]:
         "externalPids": [],
         "runtimeHome": str(profile_runtime_paths(profile)[0]),
         "usesSourceConfig": bool(profile.get("sourceRoot")),
+        "iconKey": profile.get("iconKey", DEFAULT_ICON_KEY),
+        "iconLabel": ICON_PRESETS.get(profile.get("iconKey"), ICON_PRESETS[DEFAULT_ICON_KEY])["label"],
+        "iconColor": ICON_PRESETS.get(profile.get("iconKey"), ICON_PRESETS[DEFAULT_ICON_KEY])["color"],
+        "taskbarAppUserModelId": taskbar_app_user_model_id(profile),
+        "iconPresets": [{"key": key, **value} for key, value in ICON_PRESETS.items()],
+        **taskbar_state(profile, discovered_pids),
+        **runtime_config_state(profile),
     }
 
 
@@ -306,20 +502,8 @@ def validate_profile(profile: dict[str, Any]) -> None:
         raise ValueError(f"工作区不存在：{profile['workspace']}")
     if profile.get("wireApi") not in {"responses", "chat"}:
         raise ValueError("协议必须是 responses 或 chat")
-
-
-def read_toml_value(text: str, key: str) -> str:
-    match = re.search(rf"^\s*{re.escape(key)}\s*=\s*(\"(?:\\.|[^\"])*\"|[^\s#]+)\s*$", text, re.MULTILINE)
-    if not match:
-        return ""
-    raw = match.group(1)
-    if not raw.startswith('"'):
-        return raw
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        return ""
-    return str(value)
+    if profile.get("iconKey") not in (None, *ICON_PRESETS):
+        raise ValueError("任务栏图标预设无效")
 
 
 def import_existing_profiles() -> tuple[list[dict[str, Any]], list[str]]:
@@ -340,24 +524,26 @@ def import_existing_profiles() -> tuple[list[dict[str, Any]], list[str]]:
     tokenapi_key_path = tokenapi_root / "tokenapi.key"
     if tokenapi_config_path.is_file() and tokenapi_key_path.is_file():
         try:
-            config = tokenapi_config_path.read_text(encoding="utf-8")
+            config, _, provider = selected_config(read_config(tokenapi_config_path))
             protected = tokenapi_key_path.read_text(encoding="utf-8").strip()
+            if provider.get("experimental_bearer_token") and not provider.get("env_key"):
+                protected = protect_token(provider["experimental_bearer_token"])
             profile = {
                 "id": "import-tokenapi",
-                "name": "TokenAPI（隔离）",
+                "name": "隔离实例（.codex-sub2api）",
                 "isDefault": False,
                 "enabled": True,
-                "baseUrl": read_toml_value(config, "base_url") or DEFAULT_BASE_URL,
-                "model": read_toml_value(config, "model") or DEFAULT_MODEL,
-                "reasoningEffort": read_toml_value(config, "model_reasoning_effort") or DEFAULT_REASONING,
-                "wireApi": read_toml_value(config, "wire_api") or DEFAULT_WIRE_API,
+                "baseUrl": provider.get("base_url", ""),
+                "model": config.get("model", ""),
+                "reasoningEffort": config.get("model_reasoning_effort", ""),
+                "wireApi": provider.get("wire_api", DEFAULT_WIRE_API),
                 "workspace": workspace,
                 "executablePath": "",
                 "sourceRoot": str(tokenapi_root),
                 "sourceAppData": str(tokenapi_root / "appdata" / "Roaming"),
                 "tokenProtected": protected,
-                "contextWindow": read_toml_value(config, "model_context_window"),
-                "autoCompactTokenLimit": read_toml_value(config, "model_auto_compact_token_limit"),
+                "contextWindow": config.get("model_context_window"),
+                "autoCompactTokenLimit": config.get("model_auto_compact_token_limit"),
                 "modelCatalogSource": str(tokenapi_root / "tokenapi-model-catalog.json"),
             }
             validate_profile(profile)
@@ -370,26 +556,26 @@ def import_existing_profiles() -> tuple[list[dict[str, Any]], list[str]]:
     sub2api_config_path = USER_HOME / ".codex" / "config.toml"
     if sub2api_config_path.is_file():
         try:
-            config = sub2api_config_path.read_text(encoding="utf-8")
-            token = read_toml_value(config, "experimental_bearer_token")
+            config, _, provider = selected_config(read_config(sub2api_config_path))
+            token = provider.get("experimental_bearer_token")
             if not token:
                 raise ValueError("没有找到 experimental_bearer_token")
             profile = {
                 "id": "import-sub2api",
-                "name": "Sub2API（现有配置）",
+                "name": "默认实例（.codex）",
                 "isDefault": True,
                 "enabled": True,
-                "baseUrl": read_toml_value(config, "base_url") or "https://www.hkiller.com:18080",
-                "model": read_toml_value(config, "model") or DEFAULT_MODEL,
-                "reasoningEffort": read_toml_value(config, "model_reasoning_effort") or "high",
-                "wireApi": read_toml_value(config, "wire_api") or DEFAULT_WIRE_API,
+                "baseUrl": provider.get("base_url", ""),
+                "model": config.get("model", ""),
+                "reasoningEffort": config.get("model_reasoning_effort", ""),
+                "wireApi": provider.get("wire_api", DEFAULT_WIRE_API),
                 "workspace": workspace,
                 "executablePath": "",
                 "sourceRoot": str(USER_HOME / ".codex"),
                 "sourceAppData": str(USER_HOME / "AppData" / "Roaming"),
                 "tokenProtected": protect_token(token),
-                "contextWindow": read_toml_value(config, "model_context_window"),
-                "autoCompactTokenLimit": read_toml_value(config, "model_auto_compact_token_limit"),
+                "contextWindow": config.get("model_context_window"),
+                "autoCompactTokenLimit": config.get("model_auto_compact_token_limit"),
             }
             validate_profile(profile)
             imported.append(profile)
@@ -405,6 +591,9 @@ def import_existing_profiles() -> tuple[list[dict[str, Any]], list[str]]:
         if default_id is None:
             default_id = "import-sub2api" if "import-sub2api" in imported_ids else next(iter(imported_ids), None)
         for profile in imported:
+            previous = next((item for item in profiles if item.get("id") == profile["id"]), {})
+            # Re-import refreshes API metadata without resetting the user's icon.
+            profile["iconKey"] = previous.get("iconKey") or DEFAULT_ICON_KEY
             profile["isDefault"] = profile.get("id") == default_id
             profiles = [item for item in profiles if item.get("id") != profile["id"]]
             profiles.append(profile)
@@ -417,6 +606,15 @@ def upsert_profile(payload: dict[str, Any]) -> dict[str, Any]:
     profile_id = str(payload.get("id") or uuid.uuid4())
     profiles = load_profiles()
     old = next((item for item in profiles if item.get("id") == profile_id), {})
+    if old.get("sourceRoot"):
+        actual = runtime_config_state(old)
+        for key in ("baseUrl", "model", "reasoningEffort", "wireApi"):
+            if key in payload and payload[key] != actual[key]:
+                raise ValueError("导入实例的 API 配置来自原文件，请直接编辑 config.toml")
+        if payload.get("token") or payload.get("clearToken"):
+            raise ValueError("导入实例的认证来自原配置，请在原配置中修改")
+        payload = {key: value for key, value in payload.items()
+                   if key not in {"baseUrl", "model", "reasoningEffort", "wireApi"}}
     token = payload.get("token")
     protected = old.get("tokenProtected", "")
     if payload.get("clearToken"):
@@ -439,6 +637,7 @@ def upsert_profile(payload: dict[str, Any]) -> dict[str, Any]:
         "sourceRoot": str(payload.get("sourceRoot") or old.get("sourceRoot") or "").strip(),
         "sourceAppData": str(payload.get("sourceAppData") or old.get("sourceAppData") or "").strip(),
         "tokenProtected": protected,
+        "iconKey": str(payload.get("iconKey") or old.get("iconKey") or DEFAULT_ICON_KEY),
     }
     validate_profile(profile)
     with STATE_LOCK:
@@ -575,7 +774,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/state":
             with STATE_LOCK:
                 profiles = [sanitize_profile(item) for item in load_profiles()]
-            self.send_json({"profiles": profiles, "dataRoot": str(DATA_ROOT)})
+            self.send_json({"profiles": profiles, "dataRoot": str(DATA_ROOT),
+                            "iconPresets": [{"key": key, **value} for key, value in ICON_PRESETS.items()]})
             return
         if parsed.path.startswith("/api/profiles/") and parsed.path.endswith("/log"):
             profile_id = profile_id_from_action_path(parsed.path, "log")
@@ -596,6 +796,12 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/styles.css":
             self.serve_file(ROOT / "styles.css", "text/css; charset=utf-8")
             return
+        if parsed.path.startswith("/icons/"):
+            filename = parsed.path.removeprefix("/icons/")
+            allowed = {f"{key}.{extension}" for key in ICON_PRESETS for extension in ("png", "ico")}
+            if filename in allowed:
+                self.serve_file(ROOT / "icons" / filename, "image/png" if filename.endswith(".png") else "image/x-icon")
+                return
         self.send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
     def serve_file(self, path: Path, content_type: str) -> None:
@@ -717,6 +923,11 @@ def main() -> None:
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
     PROFILES_ROOT.mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer((arguments.host, arguments.port), Handler)
+    taskbar_stop = threading.Event()
+    taskbar_thread = None
+    if os.name == "nt":
+        taskbar_thread = threading.Thread(target=taskbar_monitor, args=(taskbar_stop,), name="codex-taskbar", daemon=True)
+        taskbar_thread.start()
     address = f"http://{arguments.host}:{arguments.port}/"
     print(f"Codex Multi Launcher: {address}")
     print(f"数据目录: {DATA_ROOT}")
@@ -727,6 +938,13 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        taskbar_stop.set()
+        if taskbar_thread is not None:
+            taskbar_thread.join(timeout=5)
+        for process in list(TASKBAR_PROCESSES.values()):
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=3)
         server.server_close()
 
 

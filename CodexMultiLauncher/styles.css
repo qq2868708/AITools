@@ -51,6 +51,15 @@ h1 span { color: var(--accent-2); }
 .switch input:checked + .slider { background: var(--accent); }
 .switch input:checked + .slider::before { transform: translateX(16px); background: white; }
 .card-title { flex: 1; min-width: 0; }
+.instance-icon { display: inline-grid; place-items: center; flex: 0 0 32px; height: 32px; border-radius: 8px; background: #f2f4f8; }
+.instance-icon img { width: 32px; height: 32px; padding: 3px; }
+.icon-presets { display: flex; gap: 8px; flex-wrap: wrap; }
+.icon-preset { border: 2px solid transparent; border-radius: 10px; padding: 3px; background: transparent; }
+.icon-preset img { display: block; width: 40px; height: 40px; border-radius: 7px; background: #f2f4f8; padding: 4px; }
+.icon-preset span { display: block; margin-top: 4px; color: var(--text); font-size: 10px; }
+.icon-preset[aria-pressed="true"] { border-color: #e4e8ff; background: #ffffff18; }
+.icon-preset:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.icon-preset:disabled { opacity: .5; cursor: wait; }
 .title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .card-title strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .default-badge { flex: 0 0 auto; padding: 3px 7px; border: 1px solid #4e5bb0; border-radius: 999px; color: var(--accent-2); background: #6359db22; font-size: 10px; font-weight: 700; white-space: nowrap; }
@@ -73,6 +82,9 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #
 input[type="password"] { letter-spacing: .08em; }
 .token-row { display: flex; gap: 7px; }.token-row input { flex: 1; }
 .hint { color: #6f7c92; font-size: 10px; }
+.config-source { overflow-wrap: anywhere; font-size: 12px; }
+.config-error { color: var(--red); }
+input[readonly], select:disabled { color: #aab5c6; background: #141a24; }
 .card-actions { display: flex; justify-content: space-between; align-items: center; grid-column: 1 / -1; margin-top: 3px; }
 .action-right { display: flex; gap: 7px; }
 .set-default:disabled { color: var(--accent-2); border-color: #4e5bb0; opacity: .9; cursor: default; }

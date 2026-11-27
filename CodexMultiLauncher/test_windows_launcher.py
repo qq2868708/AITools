@@ -62,7 +62,13 @@ class WindowsLauncherTests(unittest.TestCase):
                     subprocess.run(['taskkill.exe', '/PID', str(caller.pid), '/T', '/F'], capture_output=True)
                     caller.wait(timeout=5)
                 if service_pid is not None:
-                    subprocess.run(['taskkill.exe', '/PID', str(service_pid), '/F'], capture_output=True)
+                    # The test service can have a short-lived WMI query child.
+                    # Wait for its process tree to release server.log before
+                    # TemporaryDirectory removes the disposable test directory.
+                    subprocess.run(['taskkill.exe', '/PID', str(service_pid), '/T', '/F'], capture_output=True)
+                    subprocess.run([windows_ps, '-NoProfile', '-Command',
+                                    f'Wait-Process -Id {service_pid} -Timeout 5 -ErrorAction SilentlyContinue'],
+                                   capture_output=True, timeout=10)
 
     def test_package_launch_and_stop_for_imported_and_new_profiles(self):
         with tempfile.TemporaryDirectory(prefix="codex-launch-probe-") as directory:

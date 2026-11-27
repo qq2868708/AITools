@@ -85,3 +85,65 @@ test('a disconnected service disables stale switches and reports recovery instru
   await vm.runInContext('refresh()', app);
   assert.equal(app.document.querySelector('#toast').textContent, '');
 });
+
+test('imported cards show actual provider and source file with read-only API fields', async () => {
+  const app = await loadApp();
+  app.profile = { id: 'import-sub2api', name: '默认实例（.codex）', usesSourceConfig: true,
+    provider: 'HE_Gateway', baseUrl: 'https://current.invalid/v1', model: 'current-model',
+    reasoningEffort: 'ultra', wireApi: 'responses', configPath: 'C:\\original\\config.toml',
+    authSource: '配置文件 Bearer Token', authStatus: '已配置', contextWindow: 280000,
+    autoCompactTokenLimit: 240000 };
+  const html = vm.runInContext('profileTemplate(profile)', app);
+  assert.match(html, /HE_Gateway · https:\/\/current.invalid\/v1 · current-model/);
+  assert.match(html, /C:\\original\\config.toml/);
+  assert.match(html, /class="baseUrl"[^>]+ readonly/);
+  assert.match(html, /class="reasoningEffort" disabled/);
+  assert.match(html, /配置文件 Bearer Token/);
+  assert.match(html, /280000/);
+  assert.match(html, /240000/);
+  assert.doesNotMatch(html, /class="token"/);
+});
+
+test('imported card saves only launcher metadata', async () => {
+  const app = await loadApp();
+  vm.runInContext('state.profiles = [{ id: "imported", usesSourceConfig: true }]', app);
+  app.card = { dataset: { id: 'imported' }, querySelector(selector) {
+    const fields = { '.name': { value: 'Name' }, '.workspace': { value: 'C:\\work' },
+      '.executablePath': { value: '' }, '.enabled': { checked: false } };
+    if (selector === '.iconKey') return { value: 'codex-green' };
+    assert.ok(selector in fields, 'saving an imported card must not read API or token fields');
+    return fields[selector];
+  } };
+  const payload = JSON.parse(vm.runInContext('JSON.stringify(collect(card))', app));
+  assert.deepEqual(payload, { id: 'imported', name: 'Name', workspace: 'C:\\work', executablePath: '', enabled: false, iconKey: 'codex-green' });
+});
+
+test('config errors replace the API summary and are escaped', async () => {
+  const app = await loadApp();
+  app.profile = { id: 'bad', usesSourceConfig: true, configError: '<unreadable>',
+    baseUrl: 'https://stale.invalid', model: 'stale-model' };
+  const html = vm.runInContext('profileTemplate(profile)', app);
+  assert.match(html, /class="meta config-error"/);
+  assert.match(html, /&lt;unreadable&gt;/);
+  assert.doesNotMatch(html, /<unreadable>/);
+});
+
+test('new cards retain editable API fields and token input', async () => {
+  const app = await loadApp();
+  app.profile = { id: 'new', baseUrl: 'https://new.invalid', model: 'model', reasoningEffort: 'xhigh' };
+  const html = vm.runInContext('profileTemplate(profile)', app);
+  assert.match(html, /class="token"/);
+  assert.doesNotMatch(html, /class="baseUrl"[^>]+ readonly/);
+});
+
+test('preset picker previews all server presets and identifies the applied selection', async () => {
+  const app = await loadApp();
+  app.profile = { id: 'icons', iconKey: 'codex-green', taskbarMessage: '任务栏图标已应用',
+    iconPresets: [{ key: 'codex-original', label: '原版', color: '#000000' }, { key: 'codex-green', label: '绿色', color: '#27ae60' }] };
+  const html = vm.runInContext('profileTemplate(profile)', app);
+  assert.match(html, /class="iconKey" type="hidden" value="codex-green"/);
+  assert.match(html, /data-icon-key="codex-original"[^>]*aria-pressed="false"/);
+  assert.match(html, /data-icon-key="codex-green"[^>]*aria-pressed="true"/);
+  assert.match(html, /src="\/icons\/codex-green.png"/);
+  assert.match(html, /任务栏图标已应用/);
+});
